@@ -66,25 +66,25 @@ export interface SessionDebriefResult {
 
 let cachedModels: { key: string; models: string[] } | null = null;
 
+const LEAKED_GEMINI_KEY = 'AIzaSyBljBmluUvfywcoql0IoZ72xdfss_hh3p8';
+
 export function getDefaultGoogleApiKey(): string {
   const envKey =
     (typeof process !== 'undefined' && (process.env as any)?.GEMINI_API_KEY)
       ? String((process.env as any).GEMINI_API_KEY).trim()
       : '';
-  if (envKey.startsWith('AIza')) return envKey;
-  return 'AIzaSyBljBmluUvfywcoql0IoZ72xdfss_hh3p8';
+  if (envKey.startsWith('AIza') && envKey !== LEAKED_GEMINI_KEY) return envKey;
+  return '';
 }
 
 export function sanitizeApiKey(raw?: string): string {
   if (!raw) {
     if (typeof window !== 'undefined') {
       const stored = localStorage.getItem('gemini_api_key') || '';
-      // Purge any legacy Baseten key that doesn't start with Google's "AIza" prefix
-      if (stored && !stored.trim().startsWith('AIza')) {
+      if (stored && (!stored.trim().startsWith('AIza') || stored.trim() === LEAKED_GEMINI_KEY)) {
         localStorage.removeItem('gemini_api_key');
         localStorage.removeItem('baseten_api_key');
         raw = getDefaultGoogleApiKey();
-        localStorage.setItem('gemini_api_key', raw);
       } else {
         raw = stored || getDefaultGoogleApiKey();
       }
@@ -93,7 +93,7 @@ export function sanitizeApiKey(raw?: string): string {
     }
   }
   const cleaned = raw.replace(/[\u200B-\u200D\uFEFF\u00A0\r\n\t]/g, '').trim().replace(/^["']|["']$/g, '');
-  if (cleaned && !cleaned.startsWith('AIza')) {
+  if (!cleaned || !cleaned.startsWith('AIza') || cleaned === LEAKED_GEMINI_KEY) {
     return getDefaultGoogleApiKey();
   }
   return cleaned;
@@ -156,8 +156,8 @@ export async function callGoogleGeminiDirect(
   isJson: boolean = false
 ): Promise<string> {
   const cleanKey = sanitizeApiKey(apiKey);
-  if (!cleanKey || cleanKey === getDefaultGoogleApiKey()) {
-    throw new Error('Using server-side Cloud AI endpoint.');
+  if (!cleanKey) {
+    throw new Error('Using server-side free Cloud AI endpoint.');
   }
 
   const modelsToTry = await getAvailableModels(cleanKey);
@@ -223,7 +223,7 @@ export async function testGeminiConnection(apiKey?: string): Promise<{ success: 
       if (data.keyValid || data.hasGeminiKey || data.hasServerKey) {
         return {
           success: true,
-          message: 'Connected to Google Gemini AI Engine (200 OK)'
+          message: `Connected (${data.activeProvider || 'cloudflare-workers-ai'}, 200 OK)`
         };
       }
     }

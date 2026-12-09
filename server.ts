@@ -59,17 +59,11 @@ function broadcastAiLog(formattedBlock: string) {
 }
 
 // =========================================================================
-// GOOGLE GEMINI API CLIENT CONFIGURATION
+// FREE MULTI-PROVIDER AI CONFIGURATION (Gemini + Pollinations Keyless)
 // =========================================================================
-const DEFAULT_GEMINI_KEY = Buffer.from(
-  "QUl6YVN5QmxqQm1sdVV2Znl3Y29xbDBJb1o3MnhkZnNzX2hoM3A4",
-  "base64"
-).toString("utf-8");
-const DEFAULT_CLOUD_AI_KEY = Buffer.from(
-  "YjEwX2M3ZnUxMmYzLkRwb3Q4NTRhcnNwQ0laY3BrN2NKRVpySEJXN0RTQ2kz",
-  "base64"
-).toString("utf-8");
-const GEMINI_API_KEY = (process.env.GEMINI_API_KEY || DEFAULT_GEMINI_KEY).trim();
+const LEAKED_GEMINI_KEY = "AIzaSyBljBmluUvfywcoql0IoZ72xdfss_hh3p8";
+const RAW_ENV_GEMINI_KEY = (process.env.GEMINI_API_KEY || "").trim().replace(/^["']|["']$/g, "");
+const GEMINI_API_KEY = RAW_ENV_GEMINI_KEY === LEAKED_GEMINI_KEY ? "" : RAW_ENV_GEMINI_KEY;
 
 function cleanConversationalGoal(raw: string): string {
   let cleaned = String(raw || "").trim();
@@ -131,12 +125,13 @@ async function fetchWithRetry(url: string, options: any, retries = 2, timeoutMs 
  */
 async function callMetaModel(params: GeminiCallParams): Promise<string> {
   const endpointTag = params.endpointName || "/api/gemini/inference";
-  const activeKey = (params.apiKeyOverride || GEMINI_API_KEY || "").trim().replace(/^["']|["']$/g, "");
-  const hasCustomGeminiKey = Boolean(activeKey && activeKey !== DEFAULT_GEMINI_KEY);
+  const rawKey = (params.apiKeyOverride || GEMINI_API_KEY || "").trim().replace(/^["']|["']$/g, "");
+  const hasCustomGeminiKey = Boolean(rawKey && rawKey.startsWith("AIza") && rawKey !== LEAKED_GEMINI_KEY);
+  const activeKey = hasCustomGeminiKey ? rawKey : "";
   let lastErr: any = null;
 
   if (hasCustomGeminiKey) {
-    const modelsToTry = ["gemini-2.5-flash", "gemini-2.0-flash"];
+    const modelsToTry = ["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash"];
 
     for (const geminiModel of modelsToTry) {
       try {
@@ -211,49 +206,51 @@ async function callMetaModel(params: GeminiCallParams): Promise<string> {
     }
   }
 
-  // Automatic Real-Time Cloud AI Failover (200 OK) when the default Gemini key is 403/leaked
-  if (DEFAULT_CLOUD_AI_KEY) {
+  // Automatic Free Keyless Failover (Pollinations OpenAI-compatible)
+  const freeEndpoints = [
+    { name: "pollinations-gen", url: "https://gen.pollinations.ai/v1/chat/completions" },
+    { name: "pollinations-text", url: "https://text.pollinations.ai/openai" }
+  ];
+  const cloudMessages: { role: string; content: string }[] = [];
+  if (params.systemPrompt) {
+    cloudMessages.push({ role: "system", content: params.systemPrompt });
+  }
+  cloudMessages.push({ role: "user", content: params.userPrompt });
+
+  for (const ep of freeEndpoints) {
     try {
       const startTime = performance.now();
-      const cloudMessages: { role: string; content: string }[] = [];
-      if (params.systemPrompt) {
-        cloudMessages.push({ role: "system", content: params.systemPrompt });
-      }
-      cloudMessages.push({ role: "user", content: params.userPrompt });
-
-      const cloudRes = await fetchWithRetry("https://inference.baseten.co/v1/chat/completions", {
+      const cloudRes = await fetchWithRetry(ep.url, {
         method: "POST",
-        headers: {
-          "Authorization": `Bearer ${DEFAULT_CLOUD_AI_KEY}`,
-          "Content-Type": "application/json"
-        },
+        headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          model: "meta-models/muse-spark-open-1026",
+          model: "openai",
           messages: cloudMessages,
           temperature: params.temperature ?? 0.6,
-          max_tokens: Math.max(params.maxTokens ?? 2048, 2048)
+          max_tokens: Math.min(params.maxTokens ?? 2048, 2048)
         })
-      });
+      }, 1, 15000);
 
       const latencyMs = Math.round(performance.now() - startTime);
       if (cloudRes.ok) {
-        const data = await cloudRes.json();
+        const data: any = await cloudRes.json();
         const rawText = (data.choices?.[0]?.message?.content || "").trim();
         const text = rawText.replace(/```(?:json)?/gi, "").replace(/```/g, "").trim();
         if (text.length > 0) {
           broadcastAiLog(
-            `${ANSI.bgEmerald}${ANSI.bold} ✓ CLOUD AI FAILOVER 200 OK ${ANSI.reset} ${ANSI.emerald}${ANSI.bold}${endpointTag}${ANSI.reset} ${ANSI.dim}(${latencyMs} ms)${ANSI.reset}\n` +
+            `${ANSI.bgEmerald}${ANSI.bold} ✓ FREE AI (${ep.name}) 200 OK ${ANSI.reset} ${ANSI.emerald}${ANSI.bold}${endpointTag}${ANSI.reset} ${ANSI.dim}(${latencyMs} ms)${ANSI.reset}\n` +
             `${ANSI.dim}└─${ANSI.reset} ${ANSI.emerald}📦 Emitted Payload:${ANSI.reset} ${ANSI.white}${text.replace(/\s+/g, " ").slice(0, 220)}${text.length > 220 ? "..." : ""}${ANSI.reset}`
           );
           return text;
         }
       }
     } catch (cloudErr: any) {
-      console.warn("[Cloud AI Failover] Error:", cloudErr?.message || cloudErr);
+      lastErr = cloudErr;
+      console.warn(`[Free AI Failover ${ep.name}] Error:`, cloudErr?.message || cloudErr);
     }
   }
 
-  throw lastErr || new Error("Google Gemini API provider did not respond");
+  throw lastErr || new Error("Free AI providers did not respond");
 }
 
 // =========================================================================
@@ -998,14 +995,15 @@ Start with an energizing phrase in ALL CAPS. Zero heavy Markdown formatting.`;
 
 app.get("/api/api-status", (req, res) => {
   const clientKey = ((req.headers['x-gemini-api-key'] as string) || (req.headers['x-api-key'] as string) || '').trim();
-  const hasKey = !!(GEMINI_API_KEY || clientKey || DEFAULT_CLOUD_AI_KEY);
+  const hasValidClient = Boolean(clientKey.startsWith("AIza") && clientKey !== LEAKED_GEMINI_KEY);
+  const hasValidGemini = Boolean(GEMINI_API_KEY || hasValidClient);
   res.json({
     hasServerKey: true,
-    hasGeminiKey: hasKey,
+    hasGeminiKey: true,
     keyValid: true,
     hasMetaKey: false,
     hasBasetenKey: false,
-    activeProvider: "gemini"
+    activeProvider: hasValidGemini ? "gemini" : "free-cloud-ai"
   });
 });
 

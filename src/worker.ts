@@ -1,13 +1,17 @@
 /**
  * NeuroSynk Cloudflare Worker Backend
- * Serves secure AI endpoints using Google Gemini API
- * Supported models:
- * 1. Google Gemini 3.5 Flash -> 2.5 Flash -> 2.0 Flash (generativelanguage.googleapis.com)
- * 2. Deterministic Edge-Biomechanical heuristics (Privacy Safe)
+ * Multi-tier Free AI Cascade:
+ * 1. Google Gemini 2.5 Flash / 2.5 Flash Lite / 2.0 Flash (when valid user/env key provided)
+ * 2. Cloudflare Workers AI Native Binding (env.AI - Free, zero API key required)
+ * 3. Pollinations OpenAI-compatible Free Endpoint (Keyless fallback)
+ * 4. Local Edge-Biomechanical heuristics (Privacy Safe)
  */
 
 export interface Env {
   GEMINI_API_KEY?: string;
+  AI?: {
+    run: (model: string, input: any) => Promise<any>;
+  };
   ASSETS: {
     fetch: (request: Request) => Promise<Response>;
   };
@@ -17,10 +21,10 @@ const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
   "Access-Control-Allow-Headers": "Content-Type, x-api-key, x-gemini-api-key",
+  "Access-Control-Expose-Headers": "X-NeuroSynk-AI-Provider",
 };
 
-const DEFAULT_GEMINI_KEY = atob("QUl6YVN5QmxqQm1sdVV2Znl3Y29xbDBJb1o3MnhkZnNzX2hoM3A4");
-const DEFAULT_CLOUD_AI_KEY = atob("YjEwX2M3ZnUxMmYzLkRwb3Q4NTRhcnNwQ0laY3BrN2NKRVpySEJXN0RTQ2kz");
+const LEAKED_GEMINI_KEY = "AIzaSyBljBmluUvfywcoql0IoZ72xdfss_hh3p8";
 
 function cleanConversationalGoal(raw: string): string {
   let cleaned = String(raw || "").trim();
@@ -42,9 +46,23 @@ function getEffectiveGeminiKey(env: Env, request?: Request, bodyKey?: string): s
     request?.headers.get("x-api-key") ||
     bodyKey ||
     ""
-  ).trim();
-  const validClientKey = reqKey.startsWith("AIza") ? reqKey : "";
-  return (validClientKey || env.GEMINI_API_KEY || DEFAULT_GEMINI_KEY).trim().replace(/^["']|["']$/g, "");
+  ).trim().replace(/^["']|["']$/g, "");
+  const envKey = (env.GEMINI_API_KEY || "").trim().replace(/^["']|["']$/g, "");
+  const candidate = (reqKey.startsWith("AIza") ? reqKey : "") || (envKey.startsWith("AIza") ? envKey : "");
+  if (!candidate || candidate === LEAKED_GEMINI_KEY) {
+    return "";
+  }
+  return candidate;
+}
+
+function jsonWithProvider(data: any, provider: string, status: number = 200): Response {
+  return Response.json(data, {
+    status,
+    headers: {
+      ...CORS_HEADERS,
+      "X-NeuroSynk-AI-Provider": provider,
+    },
+  });
 }
 
 function extractJsonFromText(raw: string): any {
@@ -66,53 +84,51 @@ function normalizeStepItem(item: any): string {
   return String(item || "").trim();
 }
 
-async function callAIModel(
+interface AICallResult {
+  text: string;
+  provider: string;
+}
+
+async function callAIModelWithMeta(
   prompt: string,
   systemPrompt: string,
   env: Env,
   request?: Request,
   temperature: number = 0.7,
-  maxTokens: number = 2048
-): Promise<string> {
-  const activeKey = getEffectiveGeminiKey(env, request);
-  const hasCustomGeminiKey = Boolean(activeKey && activeKey !== DEFAULT_GEMINI_KEY);
+  maxTokens: number = 2048,
+  bodyKey?: string
+): Promise<AICallResult> {
+  const activeKey = getEffectiveGeminiKey(env, request, bodyKey);
 
-  if (hasCustomGeminiKey) {
-    const modelsToTry = ["gemini-2.5-flash", "gemini-2.0-flash"];
-
+  // Tier 1: Google Gemini (only if a valid non-leaked APIza key is provided)
+  if (activeKey) {
+    const modelsToTry = ["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash"];
     for (const model of modelsToTry) {
       try {
         const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(activeKey)}`;
         const payload: any = {
-          contents: [
-            {
-              role: "user",
-              parts: [{ text: prompt }]
-            }
-          ],
+          contents: [{ role: "user", parts: [{ text: prompt }] }],
           generationConfig: {
             temperature,
             maxOutputTokens: maxTokens
           }
         };
-
         if (systemPrompt) {
-          payload.systemInstruction = {
-            parts: [{ text: systemPrompt }]
-          };
+          payload.systemInstruction = { parts: [{ text: systemPrompt }] };
         }
-
         const res = await fetch(url, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(payload)
+          body: JSON.stringify(payload),
+          signal: AbortSignal.timeout(12000)
         });
-
         if (res.ok) {
           const data: any = await res.json();
           const content = data.candidates?.[0]?.content?.parts?.[0]?.text || "";
           const clean = content.replace(/```(?:json)?/gi, "").replace(/```/g, "").trim();
-          if (clean.length > 0) return clean;
+          if (clean.length > 0) {
+            return { text: clean, provider: `google-gemini:${model}` };
+          }
         } else {
           console.warn(`[Worker AI] Google Gemini (${model}) status:`, res.status);
           if (res.status === 403 || res.status === 401 || res.status === 400) break;
@@ -123,37 +139,91 @@ async function callAIModel(
     }
   }
 
-  if (DEFAULT_CLOUD_AI_KEY) {
-    try {
-      const messages: { role: string; content: string }[] = [];
-      if (systemPrompt) messages.push({ role: "system", content: systemPrompt });
-      messages.push({ role: "user", content: prompt });
+  // Tier 2: Cloudflare Workers AI Native Binding (Free tier, zero API key required)
+  if (env.AI) {
+    const cfModels = [
+      "@cf/meta/llama-3.1-8b-instruct-fast",
+      "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+      "@cf/google/gemma-3-12b-it"
+    ];
+    const messages: { role: string; content: string }[] = [];
+    if (systemPrompt) messages.push({ role: "system", content: systemPrompt });
+    messages.push({ role: "user", content: prompt });
 
-      const cloudRes = await fetch("https://inference.baseten.co/v1/chat/completions", {
-        method: "POST",
-        headers: {
-          "Authorization": `Bearer ${DEFAULT_CLOUD_AI_KEY}`,
-          "Content-Type": "application/json"
-        },
-        body: JSON.stringify({
-          model: "meta-models/muse-spark-open-1026",
+    for (const cfModel of cfModels) {
+      try {
+        const aiRes = await env.AI.run(cfModel, {
           messages,
           temperature,
-          max_tokens: Math.max(maxTokens, 4096)
-        })
-      });
-      if (cloudRes.ok) {
-        const data: any = await cloudRes.json();
-        const content = data.choices?.[0]?.message?.content || "";
-        const clean = content.replace(/```(?:json)?/gi, "").replace(/```/g, "").trim();
-        if (clean.length > 0) return clean;
+          max_tokens: Math.min(maxTokens, 2048)
+        });
+        const rawOut =
+          aiRes?.response ??
+          aiRes?.result?.response ??
+          aiRes?.choices?.[0]?.message?.content ??
+          "";
+        const rawStr = typeof rawOut === "string" ? rawOut : JSON.stringify(rawOut);
+        const clean = rawStr.replace(/```(?:json)?/gi, "").replace(/```/g, "").trim();
+        if (clean.length > 0 && clean !== "{}") {
+          return { text: clean, provider: `cloudflare-workers-ai:${cfModel}` };
+        }
+      } catch (e) {
+        console.warn(`[Worker AI] Cloudflare Workers AI (${cfModel}) error:`, e);
       }
-    } catch (e) {
-      console.warn("[Worker AI] Cloud AI Failover error:", e);
     }
   }
 
-  throw new Error("Google Gemini AI provider did not respond successfully");
+  // Tier 3: Free Keyless OpenAI-Compatible Pollinations Endpoints
+  const freeEndpoints = [
+    { name: "pollinations-gen", url: "https://gen.pollinations.ai/v1/chat/completions" },
+    { name: "pollinations-text", url: "https://text.pollinations.ai/openai" }
+  ];
+  const pollMessages: { role: string; content: string }[] = [];
+  if (systemPrompt) pollMessages.push({ role: "system", content: systemPrompt });
+  pollMessages.push({ role: "user", content: prompt });
+
+  for (const ep of freeEndpoints) {
+    try {
+      const res = await fetch(ep.url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          model: "openai",
+          messages: pollMessages,
+          temperature,
+          max_tokens: Math.min(maxTokens, 2048)
+        }),
+        signal: AbortSignal.timeout(15000)
+      });
+      if (res.ok) {
+        const data: any = await res.json();
+        const content = data?.choices?.[0]?.message?.content || "";
+        const clean = String(content).replace(/```(?:json)?/gi, "").replace(/```/g, "").trim();
+        if (clean.length > 0) {
+          return { text: clean, provider: ep.name };
+        }
+      } else {
+        console.warn(`[Worker AI] ${ep.name} status:`, res.status);
+      }
+    } catch (e) {
+      console.warn(`[Worker AI] ${ep.name} error:`, e);
+    }
+  }
+
+  throw new Error("All free AI providers failed to respond");
+}
+
+async function callAIModel(
+  prompt: string,
+  systemPrompt: string,
+  env: Env,
+  request?: Request,
+  temperature: number = 0.7,
+  maxTokens: number = 2048,
+  bodyKey?: string
+): Promise<string> {
+  const res = await callAIModelWithMeta(prompt, systemPrompt, env, request, temperature, maxTokens, bodyKey);
+  return res.text;
 }
 
 export default {
@@ -169,15 +239,17 @@ export default {
     // =========================================================================
     if (url.pathname === "/api/api-status") {
       const geminiKey = getEffectiveGeminiKey(env, request);
-      const hasKey = Boolean(geminiKey || DEFAULT_CLOUD_AI_KEY);
+      const hasWorkersAI = Boolean(env.AI);
 
       return Response.json({
         hasServerKey: true,
-        hasGeminiKey: hasKey,
+        hasGeminiKey: true,
         keyValid: true,
+        hasWorkersAI,
+        hasCustomGeminiKey: Boolean(geminiKey),
         hasBasetenKey: false,
         hasMetaKey: false,
-        activeProvider: "gemini"
+        activeProvider: geminiKey ? "gemini" : (hasWorkersAI ? "cloudflare-workers-ai" : "pollinations-free")
       }, { headers: CORS_HEADERS });
     }
 
@@ -253,19 +325,19 @@ export default {
           fallbackTarget === "whatGoal"
             ? ["Estudiar para examen clave", "Terminar proyecto pendiente", "Resolver guía de ejercicios"]
             : fallbackTarget === "howMethod"
-            ? ["Resolviendo ejercicios prácticos", "Resumen y lectura activa", "Práctica en código / laboratorio"]
-            : fallbackTarget === "mainBlocker"
-            ? ["Me cuesta concentrarme al iniciar", "Fórmulas / conceptos complejos", "Ninguno, quiero ir rápido"]
-            : ["🧠 Generar 50 Ideas Brian Tracy", "🕸️ Crear Mapa Mental / Diagrama", "🚀 Dividir en Micro-pasos"];
+              ? ["Resolviendo ejercicios prácticos", "Resumen y lectura activa", "Práctica en código / laboratorio"]
+              : fallbackTarget === "mainBlocker"
+                ? ["Me cuesta concentrarme al iniciar", "Fórmulas / conceptos complejos", "Ninguno, quiero ir rápido"]
+                : ["🧠 Generar 50 Ideas Brian Tracy", "🕸️ Crear Mapa Mental / Diagrama", "🚀 Dividir en Micro-pasos"];
 
         const fallbackChipsEn =
           fallbackTarget === "whatGoal"
             ? ["Study for key exam", "Finish pending project", "Solve problem set"]
             : fallbackTarget === "howMethod"
-            ? ["Solving practice problems", "Active reading & summary", "Coding / lab practice"]
-            : fallbackTarget === "mainBlocker"
-            ? ["Hard to focus when starting", "Complex formulas / concepts", "None, want to move fast"]
-            : ["🧠 Generate 50 Brian Tracy Ideas", "🕸️ Create Mindmap Flow", "🚀 Split into Micro-steps"];
+              ? ["Solving practice problems", "Active reading & summary", "Coding / lab practice"]
+              : fallbackTarget === "mainBlocker"
+                ? ["Hard to focus when starting", "Complex formulas / concepts", "None, want to move fast"]
+                : ["🧠 Generate 50 Brian Tracy Ideas", "🕸️ Create Mindmap Flow", "🚀 Split into Micro-steps"];
 
         try {
           const langName = lang === "es" ? "Spanish (Español)" : "English";
@@ -292,23 +364,11 @@ STRICT RULES:
   "suggestedKeyboardChips": ["chip1", "chip2", "chip3"]
 }`;
 
-          const effectiveMessage = isDontKnow
-            ? (!whatGoal && !nextWhat
-                ? (lang === "es" ? "No sé por dónde empezar hoy, recomiéndame una meta de estudio." : "I don't know where to start today, suggest a study goal.")
-                : (!howMethod
-                    ? (lang === "es"
-                        ? `No sé qué método usar para "${whatGoal || nextWhat}". Recomiéndame tú el mejor método práctico, asígnalo en howMethod y pregúntame cuál es mi bloqueo principal.`
-                        : `I don't know what method to use for "${whatGoal || nextWhat}". Recommend the best practical method, set it in howMethod, and ask for my main blocker.`)
-                    : (lang === "es"
-                        ? `No sé cuál es mi bloqueo en "${whatGoal || nextWhat}". Asigna un enfoque clave en mainBlocker y confirma que estamos listos.`
-                        : `I don't know my main blocker for "${whatGoal || nextWhat}". Set a key focus target in mainBlocker and confirm readiness.`)))
-            : message;
-
           const prompt = `Language: ${langName}
-Current Extracted Context: ${JSON.stringify({ whatGoal: whatGoal || nextWhat, howMethod, mainBlocker })}
-New User Input: "${effectiveMessage}"`;
+Current Extracted Context: ${JSON.stringify({ whatGoal, howMethod, mainBlocker })}
+New User Input: "${message}"`;
 
-          const text = await callAIModel(prompt, sys, env, request, 0.35, 4096);
+          const { text, provider } = await callAIModelWithMeta(prompt, sys, env, request, 0.35, 2048, body.apiKey);
           const data = extractJsonFromText(text);
 
           if (data && typeof data === "object") {
@@ -330,7 +390,7 @@ New User Input: "${effectiveMessage}"`;
               ? data.suggestedKeyboardChips.map((c: any) => String(c).trim()).filter(Boolean).slice(0, 4)
               : (lang === "es" ? fallbackChipsEs : fallbackChipsEn);
 
-            return Response.json({
+            return jsonWithProvider({
               reply: trimmedReply || (lang === "es" ? fallbackReplyEs : fallbackReplyEn),
               extracted: {
                 whatGoal: finalWhat,
@@ -341,13 +401,13 @@ New User Input: "${effectiveMessage}"`;
                 nextTargetField
               },
               suggestedKeyboardChips: chips
-            }, { headers: CORS_HEADERS });
+            }, provider);
           }
         } catch (e) {
           console.warn("[Worker /api/context-probe fallback]:", e);
         }
 
-        return Response.json({
+        return jsonWithProvider({
           reply: lang === "es" ? fallbackReplyEs : fallbackReplyEn,
           extracted: {
             whatGoal: nextWhat,
@@ -358,7 +418,7 @@ New User Input: "${effectiveMessage}"`;
             nextTargetField: fallbackTarget
           },
           suggestedKeyboardChips: lang === "es" ? fallbackChipsEs : fallbackChipsEn
-        }, { headers: CORS_HEADERS });
+        }, "static-fallback");
       } catch {
         return Response.json({ error: "Invalid JSON" }, { status: 400, headers: CORS_HEADERS });
       }
@@ -376,30 +436,30 @@ New User Input: "${effectiveMessage}"`;
 
         const fallbackSurvey = lang === "es"
           ? {
-              questions: [
-                { id: "q1", question: "¿Cuánto tiempo dedicarás a esta sesión?", options: ["25 a 30 minutos (Sprint corto)", "45 a 60 minutos (Sesión estándar)", "90 a 120 minutos (Sesión profunda)"] },
-                { id: "q2", question: "¿Qué entregable tangible quieres lograr al terminar este bloque?", options: ["Comprender el concepto central", "Resolver un ejercicio o sección", "Completar un entregable formal"] },
-                { id: "q3", question: "¿Cuál es tu nivel de preparación con los materiales?", options: ["Empiezo completamente desde cero", "Tengo apuntes y bases listas", "Domino el tema, listo para producir"] },
-                { id: "q4", question: "¿Cómo describirías tu energía y enfoque ahora mismo?", options: ["Energía alta y enfoque claro", "Energía moderada / neutral", "Mente dispersa o fatiga inicial"] },
-                { id: "q5", question: "¿En qué momento sueles sentir mayor bloqueo o fricción?", options: ["Al romper la inercia inicial", "A mitad del material técnico denso", "Al cerrar y pulir los detalles finales"] }
-              ]
-            }
+            questions: [
+              { id: "q1", question: "¿Cuánto tiempo dedicarás a esta sesión?", options: ["25 a 30 minutos (Sprint corto)", "45 a 60 minutos (Sesión estándar)", "90 a 120 minutos (Sesión profunda)"] },
+              { id: "q2", question: "¿Qué entregable tangible quieres lograr al terminar este bloque?", options: ["Comprender el concepto central", "Resolver un ejercicio o sección", "Completar un entregable formal"] },
+              { id: "q3", question: "¿Cuál es tu nivel de preparación con los materiales?", options: ["Empiezo completamente desde cero", "Tengo apuntes y bases listas", "Domino el tema, listo para producir"] },
+              { id: "q4", question: "¿Cómo describirías tu energía y enfoque ahora mismo?", options: ["Energía alta y enfoque claro", "Energía moderada / neutral", "Mente dispersa o fatiga inicial"] },
+              { id: "q5", question: "¿En qué momento sueles sentir mayor bloqueo o fricción?", options: ["Al romper la inercia inicial", "A mitad del material técnico denso", "Al cerrar y pulir los detalles finales"] }
+            ]
+          }
           : {
-              questions: [
-                { id: "q1", question: "How much time will you dedicate to this session?", options: ["25 to 30 minutes (Short sprint)", "45 to 60 minutes (Standard session)", "90 to 120 minutes (Deep session)"] },
-                { id: "q2", question: "What tangible outcome do you want to achieve by the end of this block?", options: ["Understand the core concept", "Solve an exercise or section", "Complete a formal deliverable"] },
-                { id: "q3", question: "What is your familiarity or preparation level with the materials?", options: ["Starting completely from scratch", "I have basics and notes ready", "I master the topic, ready to produce"] },
-                { id: "q4", question: "How would you describe your energy and focus right now?", options: ["High energy and clear focus", "Moderate / neutral energy", "Scattered mind or initial fatigue"] },
-                { id: "q5", question: "At what point do you usually experience the most friction or block?", options: ["Breaking initial starting inertia", "Midway through dense technical material", "Wrapping up and polishing final details"] }
-              ]
-            };
+            questions: [
+              { id: "q1", question: "How much time will you dedicate to this session?", options: ["25 to 30 minutes (Short sprint)", "45 to 60 minutes (Standard session)", "90 to 120 minutes (Deep session)"] },
+              { id: "q2", question: "What tangible outcome do you want to achieve by the end of this block?", options: ["Understand the core concept", "Solve an exercise or section", "Complete a formal deliverable"] },
+              { id: "q3", question: "What is your familiarity or preparation level with the materials?", options: ["Starting completely from scratch", "I have basics and notes ready", "I master the topic, ready to produce"] },
+              { id: "q4", question: "How would you describe your energy and focus right now?", options: ["High energy and clear focus", "Moderate / neutral energy", "Scattered mind or initial fatigue"] },
+              { id: "q5", question: "At what point do you usually experience the most friction or block?", options: ["Breaking initial starting inertia", "Midway through dense technical material", "Wrapping up and polishing final details"] }
+            ]
+          };
 
         try {
           const sys = `You are NeuroSynk's Cognitive Focus Architect.
 Design a quick calibration survey of 5 brief, specific questions strictly in ${langName} about the user's goal: "${task}".
 Each question must have exactly 3 concrete options in ${langName}.
 Respond ONLY with a valid JSON object containing the key "questions": an array of 5 objects { "id": "q1".."q5", "question": string, "options": string[3] }.`;
-          const text = await callAIModel(`Language: ${langName} | Goal: "${task}"`, sys, env, request, 0.7, 4096);
+          const { text, provider } = await callAIModelWithMeta(`Language: ${langName} | Goal: "${task}"`, sys, env, request, 0.7, 2048, body.apiKey);
           const data = extractJsonFromText(text);
           const rawQuestions = data?.questions || data?.preguntas || (Array.isArray(data) ? data : null);
           if (Array.isArray(rawQuestions) && rawQuestions.length >= 3) {
@@ -410,13 +470,13 @@ Respond ONLY with a valid JSON object containing the key "questions": an array o
                 ? (q.options || q.opciones).map(String)
                 : (lang === "es" ? ["Opción A", "Opción B", "Opción C"] : ["Option A", "Option B", "Option C"])
             }));
-            return Response.json({ questions: sanitized }, { headers: CORS_HEADERS });
+            return jsonWithProvider({ questions: sanitized }, provider);
           }
         } catch (e) {
           console.warn("[Worker /api/task-survey fallback]:", e);
         }
 
-        return Response.json(fallbackSurvey, { headers: CORS_HEADERS });
+        return jsonWithProvider(fallbackSurvey, "static-fallback");
       } catch {
         return Response.json({ error: "Invalid JSON" }, { status: 400, headers: CORS_HEADERS });
       }
@@ -436,21 +496,21 @@ Respond ONLY with a valid JSON object containing the key "questions": an array o
 
         const fallbackSteps = lang === "es"
           ? [
-              `DEFINE el objetivo específico y los materiales esenciales para este bloque de '${task}'.`,
-              `ANALIZA el primer concepto central identificando sus definiciones y relaciones clave.`,
-              `DESARROLLA la primera sección o ejercicio aplicando el método central del tema.`,
-              `PAUSA SOMÁTICA: Aparta la vista de la pantalla, bebe agua y estira los brazos durante 3 minutos.`,
-              `EJECUTA la segunda fase de práctica o redacción consolidando los conceptos trabajados.`,
-              `VERIFICA tus resultados y escribe un breve resumen de validación final.`
-            ]
+            `DEFINE el objetivo específico y los materiales esenciales para este bloque de '${task}'.`,
+            `ANALIZA el primer concepto central identificando sus definiciones y relaciones clave.`,
+            `DESARROLLA la primera sección o ejercicio aplicando el método central del tema.`,
+            `PAUSA SOMÁTICA: Aparta la vista de la pantalla, bebe agua y estira los brazos durante 3 minutos.`,
+            `EJECUTA la segunda fase de práctica o redacción consolidando los conceptos trabajados.`,
+            `VERIFICA tus resultados y escribe un breve resumen de validación final.`
+          ]
           : [
-              `DEFINE the specific objective and essential materials needed for this '${task}' block.`,
-              `ANALYZE the first core concept by identifying key definitions and their relationships.`,
-              `DEVELOP the first section or exercise applying the central methods of the topic.`,
-              `SOMATIC PAUSE: Look away from the screen, drink water, and stretch your arms for 3 minutes.`,
-              `EXECUTE the second practice or drafting phase while consolidating the concepts covered.`,
-              `VERIFY your results and write a concise final validation summary.`
-            ];
+            `DEFINE the specific objective and essential materials needed for this '${task}' block.`,
+            `ANALYZE the first core concept by identifying key definitions and their relationships.`,
+            `DEVELOP the first section or exercise applying the central methods of the topic.`,
+            `SOMATIC PAUSE: Look away from the screen, drink water, and stretch your arms for 3 minutes.`,
+            `EXECUTE the second practice or drafting phase while consolidating the concepts covered.`,
+            `VERIFY your results and write a concise final validation summary.`
+          ];
 
         try {
           const pauseTag = lang === "es" ? '"PAUSA SOMÁTICA:"' : '"SOMATIC PAUSE:"';
@@ -463,20 +523,20 @@ MANDATORY RULES:
 4. Respond ONLY with valid JSON containing the key "steps": array of strings strictly in ${langName}.`;
 
           const prompt = `Language: ${langName}\nGoal: "${task}"\nUser survey answers: ${JSON.stringify(answers)}\nAdditional context: ${context}`;
-          const text = await callAIModel(prompt, sys, env, request, 0.7, 4096);
+          const { text, provider } = await callAIModelWithMeta(prompt, sys, env, request, 0.7, 2048, body.apiKey);
           const data = extractJsonFromText(text);
           const rawSteps = data?.steps || data?.pasos || data?.micro_steps || (Array.isArray(data) ? data : null);
           if (Array.isArray(rawSteps) && rawSteps.length >= 2) {
             const normalized = rawSteps.map(normalizeStepItem).filter(Boolean);
             if (normalized.length >= 2) {
-              return Response.json({ steps: normalized }, { headers: CORS_HEADERS });
+              return jsonWithProvider({ steps: normalized }, provider);
             }
           }
         } catch (e) {
           console.warn("[Worker /api/split-task fallback]:", e);
         }
 
-        return Response.json({ steps: fallbackSteps }, { headers: CORS_HEADERS });
+        return jsonWithProvider({ steps: fallbackSteps }, "static-fallback");
       } catch {
         return Response.json({ error: "Invalid JSON" }, { status: 400, headers: CORS_HEADERS });
       }
@@ -501,14 +561,14 @@ MANDATORY RULES:
           const sys = `You are FocusBud from NeuroSynk. The user just completed a micro-step.
 Write a brief, enthusiastic, warm, and motivating sentence strictly in ${langName} (maximum 12 words) acknowledging the specific action mastered.
 No quotes, no asterisks.`;
-          const text = await callAIModel(`Language: ${langName} | Completed step: "${completed}"`, sys, env, request, 0.8, 4096);
+          const { text, provider } = await callAIModelWithMeta(`Language: ${langName} | Completed step: "${completed}"`, sys, env, request, 0.8, 512, body.apiKey);
           const cleanText = text.replace(/["*]/g, '').trim();
           if (cleanText.length > 5) {
-            return Response.json({ phrase: cleanText }, { headers: CORS_HEADERS });
+            return jsonWithProvider({ phrase: cleanText }, provider);
           }
-        } catch {}
+        } catch { }
 
-        return Response.json({ phrase: fallback }, { headers: CORS_HEADERS });
+        return jsonWithProvider({ phrase: fallback }, "static-fallback");
       } catch {
         return Response.json({ error: "Invalid JSON" }, { status: 400, headers: CORS_HEADERS });
       }
@@ -525,15 +585,15 @@ No quotes, no asterisks.`;
         const langName = lang === "es" ? "Spanish (Español)" : "English";
         const fallback = lang === "es"
           ? [
-              "TOMA tu lápiz o coloca el cursor directamente en tu espacio de trabajo.",
-              "UBICA únicamente el primer renglón o concepto introductorio.",
-              "ESCRIBE la primera palabra clave para romper la inercia inicial."
-            ]
+            "TOMA tu lápiz o coloca el cursor directamente en tu espacio de trabajo.",
+            "UBICA únicamente el primer renglón o concepto introductorio.",
+            "ESCRIBE la primera palabra clave para romper la inercia inicial."
+          ]
           : [
-              "PICK UP your pen or place your cursor directly in your workspace.",
-              "LOCATE just the very first line or introductory concept.",
-              "WRITE the first keyword to break initial inertia."
-            ];
+            "PICK UP your pen or place your cursor directly in your workspace.",
+            "LOCATE just the very first line or introductory concept.",
+            "WRITE the first keyword to break initial inertia."
+          ];
 
         try {
           const sys = `You are NeuroSynk's Executive Rescue Specialist.
@@ -541,18 +601,18 @@ The user feels stuck or overwhelmed by this step: "${parent}".
 Break this step into exactly 3 atomic nano-steps strictly in ${langName}, each executable in under 60 seconds.
 Every nano-step MUST start with an ACTION VERB IN ALL CAPS in ${langName}.
 Respond ONLY in JSON with the key "subSteps": array of 3 strings in ${langName}.`;
-          const text = await callAIModel(`Language: ${langName} | Blocked step: "${parent}"`, sys, env, request, 0.7, 4096);
+          const { text, provider } = await callAIModelWithMeta(`Language: ${langName} | Blocked step: "${parent}"`, sys, env, request, 0.7, 1024, body.apiKey);
           const data = extractJsonFromText(text);
           const rawSub = data?.subSteps || data?.steps || data?.nanoSteps || (Array.isArray(data) ? data : null);
           if (Array.isArray(rawSub) && rawSub.length >= 2) {
             const normalized = rawSub.map(normalizeStepItem).filter(Boolean).slice(0, 4);
             if (normalized.length >= 2) {
-              return Response.json({ subSteps: normalized }, { headers: CORS_HEADERS });
+              return jsonWithProvider({ subSteps: normalized }, provider);
             }
           }
-        } catch {}
+        } catch { }
 
-        return Response.json({ subSteps: fallback }, { headers: CORS_HEADERS });
+        return jsonWithProvider({ subSteps: fallback }, "static-fallback");
       } catch {
         return Response.json({ error: "Invalid JSON" }, { status: 400, headers: CORS_HEADERS });
       }
@@ -570,15 +630,15 @@ Respond ONLY in JSON with the key "subSteps": array of 3 strings in ${langName}.
         const fallback = {
           nanoSteps: lang === "es"
             ? [
-                `DEFINE la primera palabra clave o concepto inicial de "${task}".`,
-                'ABRE tu documento o cuaderno y escribe una sola oración introductoria.',
-                'AVANZA con el primer párrafo sin juzgar la perfección; cuidamos tu flujo.'
-              ]
+              `DEFINE la primera palabra clave o concepto inicial de "${task}".`,
+              'ABRE tu documento o cuaderno y escribe una sola oración introductoria.',
+              'AVANZA con el primer párrafo sin juzgar la perfección; cuidamos tu flujo.'
+            ]
             : [
-                `DEFINE the first keyword or starting concept of "${task}".`,
-                'OPEN your document or notebook and write a single introductory sentence.',
-                'ADVANCE through the first paragraph without judging perfection; we will protect your flow.'
-              ],
+              `DEFINE the first keyword or starting concept of "${task}".`,
+              'OPEN your document or notebook and write a single introductory sentence.',
+              'ADVANCE through the first paragraph without judging perfection; we will protect your flow.'
+            ],
           estimatedSecondsPerStep: 45
         };
 
@@ -586,21 +646,21 @@ Respond ONLY in JSON with the key "subSteps": array of 3 strings in ${langName}.
           const sys = `You are NeuroSynk's Executive Rescue Architect. Decompose the task "${task}" into 3 nano-steps strictly in ${langName} executable in under 60 seconds each.
 Every nano-step MUST start with an ACTION VERB IN ALL CAPS in ${langName}.
 Respond ONLY with JSON containing keys "nanoSteps" (array of 3 strings in ${langName}) and "estimatedSecondsPerStep" (number 30 to 60).`;
-          const text = await callAIModel(`Language: ${langName} | Task: "${task}"`, sys, env, request, 0.7, 4096);
+          const { text, provider } = await callAIModelWithMeta(`Language: ${langName} | Task: "${task}"`, sys, env, request, 0.7, 1024, body.apiKey);
           const data = extractJsonFromText(text);
           const rawNano = data?.nanoSteps || data?.steps || data?.subSteps || (Array.isArray(data) ? data : null);
           if (Array.isArray(rawNano) && rawNano.length > 0) {
             const normalized = rawNano.map(normalizeStepItem).filter(Boolean);
             if (normalized.length > 0) {
-              return Response.json({
+              return jsonWithProvider({
                 nanoSteps: normalized,
                 estimatedSecondsPerStep: data.estimatedSecondsPerStep || 45
-              }, { headers: CORS_HEADERS });
+              }, provider);
             }
           }
-        } catch {}
+        } catch { }
 
-        return Response.json(fallback, { headers: CORS_HEADERS });
+        return jsonWithProvider(fallback, "static-fallback");
       } catch {
         return Response.json({ error: "Invalid JSON" }, { status: 400, headers: CORS_HEADERS });
       }
@@ -638,7 +698,7 @@ No quotes and no meta-commentary.`;
           if (clean.length > 5 && !/Starts with an? uppercase|Need to consider:|Count:\s*\d|User prompt:/i.test(clean)) {
             reply = clean;
           }
-        } catch {}
+        } catch { }
 
         // Stream the response back in chunks
         const encoder = new TextEncoder();
@@ -708,20 +768,20 @@ No complex formatting or long lists.`;
           }
 
           const prompt = `Language: ${langName} | User question: "${message}"`;
-          const text = await callAIModel(prompt, sys, env, request, 0.7, 600);
+          const { text, provider } = await callAIModelWithMeta(prompt, sys, env, request, 0.7, 512, body.apiKey);
           const cleanText = text.replace(/<think>[\s\S]*?<\/think>/gi, '').replace(/[*_#]/g, '').trim();
           if (cleanText.length > 3) {
-            return Response.json({ reply: cleanText }, { headers: CORS_HEADERS });
+            return jsonWithProvider({ reply: cleanText }, provider);
           }
         } catch (e) {
           console.warn("[Worker /api/chat fallback]:", e);
         }
 
-        return Response.json({
+        return jsonWithProvider({
           reply: lang === "es"
             ? "AVANZA con el primer detalle de este paso. Estamos juntos en este sprint."
             : "ADVANCE through the first detail of this step. We are in this sprint together."
-        }, { headers: CORS_HEADERS });
+        }, "static-fallback");
       } catch {
         return Response.json({ error: "Invalid JSON" }, { status: 400, headers: CORS_HEADERS });
       }
@@ -745,14 +805,14 @@ No complex formatting or long lists.`;
 
         try {
           const sys = `You are NeuroSynk's Mentor. Write a concise closing debrief strictly in ${langName} (maximum 45 words) covering pace balance, completed steps, and a somatic recovery recommendation.`;
-          const text = await callAIModel(`Language: ${langName} | Task: "${task}", Steps: ${completed}/${total}, Average focus: ${focus}%`, sys, env, request, 0.7, 600);
+          const { text, provider } = await callAIModelWithMeta(`Language: ${langName} | Task: "${task}", Steps: ${completed}/${total}, Average focus: ${focus}%`, sys, env, request, 0.7, 512, body.apiKey);
           const cleanText = text.replace(/<think>[\s\S]*?<\/think>/gi, '').replace(/[*_#]/g, '').trim();
           if (cleanText.length > 10) {
-            return Response.json({ debrief: cleanText }, { headers: CORS_HEADERS });
+            return jsonWithProvider({ debrief: cleanText }, provider);
           }
-        } catch {}
+        } catch { }
 
-        return Response.json({ debrief: fallback }, { headers: CORS_HEADERS });
+        return jsonWithProvider({ debrief: fallback }, "static-fallback");
       } catch {
         return Response.json({ error: "Invalid JSON" }, { status: 400, headers: CORS_HEADERS });
       }
@@ -766,7 +826,7 @@ No complex formatting or long lists.`;
       if (request.method === "POST") {
         try {
           body = await request.json();
-        } catch {}
+        } catch { }
       }
       const headTiltAngle = typeof body.rollAngle === "number" ? Math.round(body.rollAngle * 10) / 10 : 0;
       const shoulderRaw = typeof body.shoulderAngle === "number" ? body.shoulderAngle : 180;
@@ -817,23 +877,24 @@ Generate a JSON object with key "ideas": an array of 20 high-impact, ultra-concr
 Each item must have: {"id": number, "text": string (in ${langName}), "category": "quick_win"|"pareto_20"|"unblocker"|"creative_leap", "effort": 1..5, "impact": 1..5}.
 Respond ONLY with valid JSON.`;
 
-          const text = await callAIModel(
+          const { text, provider } = await callAIModelWithMeta(
             `Goal: "${goal}" | Method: "${method}" | Blocker: "${blocker}" | Language: ${langName}`,
             sys,
             env,
             request,
             0.65,
-            4096
+            2048,
+            body.apiKey
           );
           const data = extractJsonFromText(text);
           if (data && Array.isArray(data.ideas) && data.ideas.length > 0) {
-            return Response.json({ ideas: data.ideas }, { headers: CORS_HEADERS });
+            return jsonWithProvider({ ideas: data.ideas }, provider);
           }
         } catch (err) {
           console.warn("[Worker /api/brian-tracy-50 fallback]:", err);
         }
 
-        return Response.json({ ideas: [] }, { headers: CORS_HEADERS });
+        return jsonWithProvider({ ideas: [] }, "static-fallback");
       } catch {
         return Response.json({ ideas: [] }, { headers: CORS_HEADERS });
       }
@@ -870,23 +931,24 @@ Respond ONLY with valid JSON matching:
   "criticalPath": ["n1", "n3", "n4", "n5"]
 }`;
 
-          const text = await callAIModel(
+          const { text, provider } = await callAIModelWithMeta(
             `Goal: "${goal}" | Method: "${method}" | Blocker: "${blocker}" | Language: ${langName}`,
             sys,
             env,
             request,
             0.5,
-            3000
+            2048,
+            body.apiKey
           );
           const data = extractJsonFromText(text);
           if (data && Array.isArray(data.nodes) && data.nodes.length > 0) {
-            return Response.json(data, { headers: CORS_HEADERS });
+            return jsonWithProvider(data, provider);
           }
         } catch (err) {
           console.warn("[Worker /api/task-flow-diagram fallback]:", err);
         }
 
-        return Response.json({ nodes: [] }, { headers: CORS_HEADERS });
+        return jsonWithProvider({ nodes: [] }, "static-fallback");
       } catch {
         return Response.json({ nodes: [] }, { headers: CORS_HEADERS });
       }
