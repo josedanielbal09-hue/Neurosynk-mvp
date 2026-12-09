@@ -457,19 +457,34 @@ New User Input: "${message}"`;
         try {
           const sys = `You are NeuroSynk's Cognitive Focus Architect.
 Design a quick calibration survey of 5 brief, specific questions strictly in ${langName} about the user's goal: "${task}".
-Each question must have exactly 3 concrete options in ${langName}.
-Respond ONLY with a valid JSON object containing the key "questions": an array of 5 objects { "id": "q1".."q5", "question": string, "options": string[3] }.`;
+Each question MUST have an "options" array of 3 concrete, realistic answer strings in ${langName} (NEVER use generic placeholders like "Opción A" or "Option A").
+Respond ONLY with valid JSON matching this exact shape:
+{
+  "questions": [
+    { "id": "q1", "question": "...", "options": ["25-30 min (Sprint)", "45-60 min (Standard)", "90 min (Deep)"] }
+  ]
+}`;
           const { text, provider } = await callAIModelWithMeta(`Language: ${langName} | Goal: "${task}"`, sys, env, request, 0.7, 2048, body.apiKey);
           const data = extractJsonFromText(text);
           const rawQuestions = data?.questions || data?.preguntas || (Array.isArray(data) ? data : null);
           if (Array.isArray(rawQuestions) && rawQuestions.length >= 3) {
-            const sanitized = rawQuestions.map((q: any, i: number) => ({
-              id: q.id || `q${i + 1}`,
-              question: String(q.question || q.pregunta || (lang === "es" ? "Pregunta de calibración" : "Calibration question")),
-              options: Array.isArray(q.options || q.opciones) && (q.options || q.opciones).length >= 2
-                ? (q.options || q.opciones).map(String)
-                : (lang === "es" ? ["Opción A", "Opción B", "Opción C"] : ["Option A", "Option B", "Option C"])
-            }));
+            const sanitized = rawQuestions.map((q: any, i: number) => {
+              const rawOpts = q.options || q.opciones || q.choices || q.answers;
+              let optsList: string[] = [];
+              if (Array.isArray(rawOpts)) {
+                optsList = rawOpts.map((o: any) => typeof o === "string" ? o : (o?.text || o?.label || o?.value || String(o))).map((s: string) => s.trim()).filter(Boolean);
+              } else if (rawOpts && typeof rawOpts === "object") {
+                optsList = Object.values(rawOpts).map((o: any) => String(o).trim()).filter(Boolean);
+              }
+              const isGenericPlaceholder = optsList.length < 2 || optsList.every((o) => /^opci[oó]n\s*[a-c1-3]$|^option\s*[a-c1-3]$/i.test(o));
+              return {
+                id: q.id || `q${i + 1}`,
+                question: String(q.question || q.pregunta || fallbackSurvey.questions[i % fallbackSurvey.questions.length].question),
+                options: isGenericPlaceholder
+                  ? fallbackSurvey.questions[i % fallbackSurvey.questions.length].options
+                  : optsList.slice(0, 4)
+              };
+            });
             return jsonWithProvider({ questions: sanitized }, provider);
           }
         } catch (e) {
@@ -769,7 +784,7 @@ No complex formatting or long lists.`;
 
           const prompt = `Language: ${langName} | User question: "${message}"`;
           const { text, provider } = await callAIModelWithMeta(prompt, sys, env, request, 0.7, 512, body.apiKey);
-          const cleanText = text.replace(/<think>[\s\S]*?<\/think>/gi, '').replace(/[*_#]/g, '').trim();
+          const cleanText = text.replace(/<think>[\s\S]*?<\/think>/gi, '').replace(/[*_#]/g, '').trim().replace(/^["']|["']$/g, '').trim();
           if (cleanText.length > 3) {
             return jsonWithProvider({ reply: cleanText }, provider);
           }
@@ -806,7 +821,7 @@ No complex formatting or long lists.`;
         try {
           const sys = `You are NeuroSynk's Mentor. Write a concise closing debrief strictly in ${langName} (maximum 45 words) covering pace balance, completed steps, and a somatic recovery recommendation.`;
           const { text, provider } = await callAIModelWithMeta(`Language: ${langName} | Task: "${task}", Steps: ${completed}/${total}, Average focus: ${focus}%`, sys, env, request, 0.7, 512, body.apiKey);
-          const cleanText = text.replace(/<think>[\s\S]*?<\/think>/gi, '').replace(/[*_#]/g, '').trim();
+          const cleanText = text.replace(/<think>[\s\S]*?<\/think>/gi, '').replace(/[*_#]/g, '').trim().replace(/^["']|["']$/g, '').trim();
           if (cleanText.length > 10) {
             return jsonWithProvider({ debrief: cleanText }, provider);
           }

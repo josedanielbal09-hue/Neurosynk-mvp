@@ -618,9 +618,15 @@ app.post("/api/task-survey", async (req, res) => {
   };
 
   try {
-    const prompt_sistema = `You are NeuroSynk's Cognitive & Task Diagnostician powered by Google Gemini.
-Your mission is to design a quick calibration survey of EXACTLY 5 brief questions in ${langName} based on the goal entered by the user.
-Respond strictly with valid JSON containing the key "questions": array of objects with "id", "question", "options" (3 concrete options each, strictly in ${langName}).`;
+    const prompt_sistema = `You are NeuroSynk's Cognitive & Task Diagnostician.
+Design a quick calibration survey of EXACTLY 5 brief questions in ${langName} based on the goal entered by the user.
+Each question MUST have an "options" array of 3 concrete, realistic answer strings in ${langName} (NEVER use generic placeholders like "Opción A" or "Option A").
+Respond ONLY with valid JSON matching:
+{
+  "questions": [
+    { "id": "q1", "question": "...", "options": ["25-30 min", "45-60 min", "90+ min"] }
+  ]
+}`;
 
     const text = await callMetaModel({
       endpointName: "/api/task-survey",
@@ -635,14 +641,24 @@ Respond strictly with valid JSON containing the key "questions": array of object
     const jsonMatch = text.match(/\{[\s\S]*\}/);
     if (jsonMatch) {
       const data = JSON.parse(jsonMatch[0]);
-      if (data.questions && Array.isArray(data.questions)) {
-        const sanitized = data.questions.map((q: any, i: number) => ({
-          id: q.id || `q${i + 1}`,
-          question: String(q.question || (lang === "es" ? "Pregunta de calibración" : "Calibration question")),
-          options: Array.isArray(q.options) && q.options.length >= 2
-            ? q.options.map(String)
-            : (lang === "es" ? ["Opción A", "Opción B", "Opción C"] : ["Option A", "Option B", "Option C"])
-        }));
+      const rawQuestions = data?.questions || data?.preguntas;
+      if (Array.isArray(rawQuestions) && rawQuestions.length >= 3) {
+        const defaultFallback = lang === "es" ? fallbackSurveyEs.questions : fallbackSurveyEn.questions;
+        const sanitized = rawQuestions.map((q: any, i: number) => {
+          const rawOpts = q.options || q.opciones || q.choices || q.answers;
+          let optsList: string[] = [];
+          if (Array.isArray(rawOpts)) {
+            optsList = rawOpts.map((o: any) => typeof o === "string" ? o : (o?.text || o?.label || o?.value || String(o))).map((s: string) => s.trim()).filter(Boolean);
+          } else if (rawOpts && typeof rawOpts === "object") {
+            optsList = Object.values(rawOpts).map((o: any) => String(o).trim()).filter(Boolean);
+          }
+          const isGenericPlaceholder = optsList.length < 2 || optsList.every((o) => /^opci[oó]n\s*[a-c1-3]$|^option\s*[a-c1-3]$/i.test(o));
+          return {
+            id: q.id || `q${i + 1}`,
+            question: String(q.question || q.pregunta || defaultFallback[i % defaultFallback.length].question),
+            options: isGenericPlaceholder ? defaultFallback[i % defaultFallback.length].options : optsList.slice(0, 4)
+          };
+        });
         res.json({ questions: sanitized });
         return;
       }
@@ -985,7 +1001,7 @@ Start with an energizing phrase in ALL CAPS. Zero heavy Markdown formatting.`;
       apiKeyOverride: headerKey
     });
 
-    const clean = text.replace(/[*_#]/g, '').trim();
+    const clean = text.replace(/[*_#]/g, '').trim().replace(/^["']|["']$/g, '').trim();
     res.json({ debrief: clean || fallbackSummary });
   } catch (err: any) {
     console.warn("[Session Debrief] Using fallback:", err?.cause?.message || err?.message || err);
